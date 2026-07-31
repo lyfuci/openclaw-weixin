@@ -34,6 +34,11 @@ import { sendWeixinMediaFile } from "./send-media.js";
 import { StreamingMarkdownFilter } from "./markdown-filter.js";
 import { sendMessageWeixin } from "./send.js";
 import { WeixinReplyProgressSender } from "./reply-progress-sender.js";
+import {
+  handleHistoryCommand,
+  isHistoryCommandBody,
+  extractHistoryArgs,
+} from "./history-command.js";
 import { handleSlashCommand } from "./slash-commands.js";
 
 const MEDIA_OUTBOUND_TEMP_DIR = path.join(resolvePreferredOpenClawTmpDir(), "weixin/media/outbound-temp");
@@ -244,6 +249,26 @@ export async function processOneMessage(
   const storePath = deps.channelRuntime.session.resolveStorePath(deps.config.session?.store, {
     agentId: route.agentId,
   });
+
+  // `/history`: handled after authorization + route/store resolution so the query
+  // is strictly scoped to this authorized peer's own session transcript. Returns
+  // before recordInboundSession so the command itself is not written to history.
+  if (isHistoryCommandBody(textBody)) {
+    logger.info(`[weixin] /history command from=${senderId}`);
+    await handleHistoryCommand({
+      args: extractHistoryArgs(textBody),
+      to: ctx.To,
+      contextToken: getContextTokenFromMsgContext(ctx),
+      baseUrl: deps.baseUrl,
+      token: deps.token,
+      agentId: route.agentId,
+      sessionKey: route.sessionKey,
+      storePath,
+      errLog: deps.errLog,
+    });
+    return;
+  }
+
   const finalized = deps.channelRuntime.reply.finalizeInboundContext(
     ctx as Parameters<typeof deps.channelRuntime.reply.finalizeInboundContext>[0],
   );
