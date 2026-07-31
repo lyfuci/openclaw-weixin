@@ -18,6 +18,7 @@ import {
   extractHistoryArgs,
   readSessionMessages,
   handleHistoryCommand,
+  lineageTranscriptSessionId,
   MAX_KEYWORD_RESULTS,
   MAX_LAST,
   SNIPPET_MAX,
@@ -481,6 +482,263 @@ describe("readSessionMessages (privacy isolation)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// lineageTranscriptSessionId (archive naming classification)
+// ---------------------------------------------------------------------------
+
+describe("lineageTranscriptSessionId", () => {
+  it("accepts a primary transcript", () => {
+    expect(lineageTranscriptSessionId("sid-abc.jsonl")).toBe("sid-abc");
+  });
+
+  it("accepts a /reset (or /new) archive", () => {
+    expect(lineageTranscriptSessionId("sid-abc.jsonl.reset.2026-07-30T10-00-00Z")).toBe("sid-abc");
+    expect(lineageTranscriptSessionId("sid-abc.jsonl.reset.2026-07-30T10-00-00.123Z")).toBe("sid-abc");
+  });
+
+  it("rejects deleted archives", () => {
+    expect(lineageTranscriptSessionId("sid-abc.jsonl.deleted.2026-07-30T10-00-00Z")).toBeNull();
+  });
+
+  it("rejects trajectory runtime + pointer artifacts", () => {
+    expect(lineageTranscriptSessionId("sid-abc.trajectory.jsonl")).toBeNull();
+    expect(lineageTranscriptSessionId("sid-abc.trajectory-path.json")).toBeNull();
+  });
+
+  it("rejects compaction checkpoints", () => {
+    expect(
+      lineageTranscriptSessionId("sid-abc.checkpoint.12345678-1234-1234-89ab-1234567890ab.jsonl"),
+    ).toBeNull();
+  });
+
+  it("rejects the store file, backups and reset suffixes without a valid timestamp", () => {
+    expect(lineageTranscriptSessionId("sessions.json")).toBeNull();
+    expect(lineageTranscriptSessionId("sessions.json.bak.1730000000")).toBeNull();
+    expect(lineageTranscriptSessionId("sid-abc.jsonl.reset.not-a-timestamp")).toBeNull();
+    expect(lineageTranscriptSessionId("sid-abc.jsonl.bak.2026-07-30T10-00-00Z")).toBeNull();
+    expect(lineageTranscriptSessionId("")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// readSessionMessages — cross-session lineage (usageFamilySessionIds)
+// ---------------------------------------------------------------------------
+
+describe("readSessionMessages (cross-session lineage)", () => {
+  let root: string;
+  let store: string;
+
+  const keyLineage = "agent:main:openclaw-weixin:acct1:peera";
+  const keyPeerB = "agent:main:openclaw-weixin:acct1:peerb";
+
+  // A UUID-shaped checkpoint suffix so validateSessionId-style naming is realistic.
+  const CKPT = "sid-cur.checkpoint.12345678-1234-1234-89ab-1234567890ab.jsonl";
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "wx-lineage-"));
+    store = path.join(root, "sessions.json");
+
+    fs.writeFileSync(
+      store,
+      JSON.stringify({
+        // Peer A: current session sid-cur, preceded by sid-old (archived on /reset).
+        [keyLineage]: {
+          sessionId: "sid-cur",
+          usageFamilySessionIds: ["sid-old", "sid-cur"],
+        },
+        // Peer B: a separate lineage in the same account/store/dir.
+        [keyPeerB]: { sessionId: "sid-peerb", usageFamilySessionIds: ["sid-peerb"] },
+      }),
+    );
+
+    // Archived predecessor (renamed by /reset): must be included.
+    fs.writeFileSync(
+      path.join(root, "sid-old.jsonl.reset.2026-07-30T10-00-00Z"),
+      [userMsg("老会话的腾讯插件问题", 1000), assistantMsg("老会话的回答", 2000)].join("\n") + "\n",
+    );
+
+    // Current live session: must be included.
+    fs.writeFileSync(
+      path.join(root, "sid-cur.jsonl"),
+      [userMsg("新会话的腾讯插件问题", 3000), assistantMsg("新会话的回答", 4000)].join("\n") + "\n",
+    );
+
+    // Peer B live + archived — different lineage, must never surface.
+    fs.writeFileSync(
+      path.join(root, "sid-peerb.jsonl"),
+      [userMsg("peerB 的腾讯插件机密", 1200)].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(root, "sid-peerb.jsonl.reset.2026-07-29T10-00-00Z"),
+      [userMsg("peerB 归档的腾讯插件机密", 900)].join("\n") + "\n",
+    );
+
+    // Excluded artifacts, all sharing the in-lineage base sid-cur / sid-old:
+    // deleted archive (user deleted), trajectory, compaction checkpoint.
+    fs.writeFileSync(
+      path.join(root, "sid-cur.jsonl.deleted.2026-07-30T09-00-00Z"),
+      [userMsg("已删除会话的腾讯插件秘密", 500)].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(root, "sid-cur.trajectory.jsonl"),
+      [userMsg("trajectory 内部的腾讯插件轨迹", 600)].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(root, CKPT),
+      [userMsg("checkpoint 内部的腾讯插件快照", 700)].join("\n") + "\n",
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("merges current + reset-archived transcripts in chronological order", () => {
+    const out = readSessionMessages({ sessionKey: keyLineage, storePath: store });
+    expect(out).toEqual([
+      { role: "user", text: "老会话的腾讯插件问题", timestamp: 1000 },
+      { role: "assistant", text: "老会话的回答", timestamp: 2000 },
+      { role: "user", text: "新会话的腾讯插件问题", timestamp: 3000 },
+      { role: "assistant", text: "新会话的回答", timestamp: 4000 },
+    ]);
+  });
+
+  it("does not leak another peer's lineage in the same directory", () => {
+    const dump = JSON.stringify(readSessionMessages({ sessionKey: keyLineage, storePath: store }));
+    expect(dump).not.toContain("peerB");
+  });
+
+  it("excludes deleted / trajectory / checkpoint artifacts even for in-lineage session ids", () => {
+    const dump = JSON.stringify(readSessionMessages({ sessionKey: keyLineage, storePath: store }));
+    expect(dump).not.toContain("已删除");
+    expect(dump).not.toContain("trajectory");
+    expect(dump).not.toContain("checkpoint");
+  });
+
+  it("keyword search spans the whole lineage, newest-first", () => {
+    const hits = searchMessages(
+      readSessionMessages({ sessionKey: keyLineage, storePath: store }),
+      "腾讯插件",
+    );
+    expect(hits.map((m) => m.text)).toEqual(["新会话的腾讯插件问题", "老会话的腾讯插件问题"]);
+  });
+
+  it("--last N reflects the lineage, not just the current session", () => {
+    const recent = takeRecent(
+      readSessionMessages({ sessionKey: keyLineage, storePath: store }),
+      3,
+    );
+    expect(recent.map((m) => m.text)).toEqual([
+      "老会话的回答",
+      "新会话的腾讯插件问题",
+      "新会话的回答",
+    ]);
+  });
+
+  it("dedupes an identical message present in both an archive and the live file", () => {
+    fs.appendFileSync(
+      path.join(root, "sid-old.jsonl.reset.2026-07-30T10-00-00Z"),
+      assistantMsg("跨文件重复内容", 2500) + "\n",
+    );
+    fs.appendFileSync(path.join(root, "sid-cur.jsonl"), assistantMsg("跨文件重复内容", 2500) + "\n");
+    const out = readSessionMessages({ sessionKey: keyLineage, storePath: store });
+    const dupCount = out.filter((m) => m.text === "跨文件重复内容").length;
+    expect(dupCount).toBe(1);
+  });
+
+  it("ignores malicious / out-of-dir session ids in usageFamilySessionIds", () => {
+    // Craft a lineage with a traversal-shaped id and a live current session.
+    const evilStore = path.join(root, "evil-sessions.json");
+    fs.writeFileSync(
+      evilStore,
+      JSON.stringify({
+        [keyLineage]: {
+          sessionId: "sid-cur",
+          usageFamilySessionIds: ["../../outside", "/etc/passwd", "sid-cur"],
+        },
+      }),
+    );
+    // A file at the location a naive `../../outside` traversal would land — it
+    // must never be read. Written outside `root`, so cleaned up explicitly.
+    const outside = path.join(root, "..", "outside.jsonl");
+    fs.writeFileSync(outside, userMsg("SHOULD NOT READ", 1) + "\n");
+    try {
+      const out = readSessionMessages({ sessionKey: keyLineage, storePath: evilStore });
+      expect(JSON.stringify(out)).not.toContain("SHOULD NOT READ");
+      // Only the safe current session is returned.
+      expect(out.map((m) => m.text)).toEqual(["新会话的腾讯插件问题", "新会话的回答"]);
+    } finally {
+      fs.rmSync(outside, { force: true });
+    }
+  });
+
+  it("tolerates non-string family ids and skips empty transcript files", () => {
+    const store2 = path.join(root, "sessions2.json");
+    fs.writeFileSync(
+      store2,
+      JSON.stringify({
+        [keyLineage]: {
+          sessionId: "sid-cur",
+          // Non-string / empty ids must be ignored, not crash or leak.
+          usageFamilySessionIds: ["sid-old", 123, null, "", "sid-empty", "sid-cur"],
+        },
+      }),
+    );
+    // An in-lineage but empty transcript file must be skipped, not throw.
+    fs.writeFileSync(path.join(root, "sid-empty.jsonl"), "");
+    const out = readSessionMessages({ sessionKey: keyLineage, storePath: store2 });
+    expect(out.map((m) => m.text)).toEqual([
+      "老会话的腾讯插件问题",
+      "老会话的回答",
+      "新会话的腾讯插件问题",
+      "新会话的回答",
+    ]);
+  });
+
+  it("orders and dedupes messages that lack timestamps", () => {
+    const store3 = path.join(root, "sessions3.json");
+    fs.writeFileSync(
+      store3,
+      JSON.stringify({
+        [keyLineage]: { sessionId: "sid-nots", usageFamilySessionIds: ["sid-nots"] },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(root, "sid-nots.jsonl"),
+      [userMsg("无时间戳甲"), assistantMsg("无时间戳乙"), userMsg("无时间戳甲")].join("\n") + "\n",
+    );
+    const out = readSessionMessages({ sessionKey: keyLineage, storePath: store3 });
+    // Second identical untimestamped user line is deduped; file order preserved.
+    expect(out.map((m) => m.text)).toEqual(["无时间戳甲", "无时间戳乙"]);
+  });
+
+  it("drops a mid-file truncated line that leaves no complete record", () => {
+    const store4 = path.join(root, "sessions4.json");
+    fs.writeFileSync(
+      store4,
+      JSON.stringify({
+        [keyLineage]: { sessionId: "sid-long", usageFamilySessionIds: ["sid-long"] },
+      }),
+    );
+    // A single long line; a tiny per-file cap slices into it with no newline left.
+    fs.writeFileSync(path.join(root, "sid-long.jsonl"), userMsg("超长单行".repeat(50), 1) + "\n");
+    const out = readSessionMessages({ sessionKey: keyLineage, storePath: store4, maxBytes: 10 });
+    expect(out).toEqual([]);
+  });
+
+  it("respects the total byte budget (newest file wins, older archive dropped)", () => {
+    // Budget = exactly the current (newest) file; the older archive can't be read.
+    const currentSize = fs.statSync(path.join(root, "sid-cur.jsonl")).size;
+    const out = readSessionMessages({
+      sessionKey: keyLineage,
+      storePath: store,
+      maxTotalBytes: currentSize,
+    });
+    expect(out.map((m) => m.text)).toEqual(["新会话的腾讯插件问题", "新会话的回答"]);
+    expect(out.some((m) => m.text === "老会话的腾讯插件问题")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // handleHistoryCommand (orchestration)
 // ---------------------------------------------------------------------------
 
@@ -552,5 +810,25 @@ describe("handleHistoryCommand", () => {
     });
     expect(sentText()).toContain("❌ 历史检索失败");
     expect(errLog).toHaveBeenCalled();
+  });
+
+  it("reads real lineage transcripts when no reader is injected", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wx-history-real-"));
+    try {
+      const store = path.join(dir, "sessions.json");
+      const key = "agent:main:openclaw-weixin:acct1:peera";
+      fs.writeFileSync(
+        store,
+        JSON.stringify({ [key]: { sessionId: "sid-r", usageFamilySessionIds: ["sid-r"] } }),
+      );
+      fs.writeFileSync(
+        path.join(dir, "sid-r.jsonl"),
+        userMsg("真实读取的腾讯插件消息", 1000) + "\n",
+      );
+      await handleHistoryCommand({ ...base, args: "腾讯插件", sessionKey: key, storePath: store });
+      expect(sentText()).toContain("真实读取的腾讯插件消息");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

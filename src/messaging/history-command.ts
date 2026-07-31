@@ -1,20 +1,29 @@
 /**
  * Weixin `/history` 指令处理模块
  *
- * 让当前微信私聊用户检索「自己与当前 OpenClaw Bot 的对话历史」。仅读取当前
- * peer 已解析出的 session transcript，按 accountId + channel + peer 隔离：
+ * 让当前微信私聊用户检索「自己与当前 OpenClaw Bot 的对话历史」。检索范围覆盖同一
+ * 直接对话 lineage：当前 session 以及 `/new`、`/reset` 之前归档下来的历史 session，
+ * 严格按 accountId + channel + peer 隔离：
  *
- * - `/history <关键词>`     跨消息精确关键词检索，最多 5 条，按时间倒序
- * - `/history --last <N>`   返回当前对话最近 N 条可见消息（N ∈ [1, 20]）
+ * - `/history <关键词>`     跨 lineage 全部消息精确关键词检索，最多 5 条，按时间倒序
+ * - `/history --last <N>`   返回同一 lineage 最近 N 条可见消息（N ∈ [1, 20]）
  * - 无参数                   返回简短中文帮助
  *
  * 安全约束：
- * - session/transcript 路径完全由 OpenClaw plugin-sdk 依据 (storePath, sessionKey)
- *   解析，调用方（process-message）在鉴权通过后才会调用本模块，且 sessionKey 由
- *   请求者自己的 peer id 推导，因此天然无法跨 peer/account/channel。
+ * - lineage 只来自当前 peer session entry 的官方字段 `usageFamilySessionIds`
+ *   （含 `sessionId` 自身），绝不扫描整个 sessions 目录去「猜」归属；目录列举仅用来
+ *   为 lineage 内的 session id 找回带时间戳的归档 transcript，命中条件是解析出的
+ *   base sessionId 必须落在该 lineage 集合内。
+ * - session/transcript 路径由 (storePath, sessionKey) 解析，调用方（process-message）
+ *   在鉴权通过后才会调用本模块，sessionKey 由请求者自己的 peer id 推导，因此天然
+ *   无法跨 peer/account/channel；其它 peer/account 的 session id 不在 lineage 集合内，
+ *   自然被排除。
+ * - 只读取 primary `<id>.jsonl` 与 `/new`、`/reset` 归档 `<id>.jsonl.reset.<iso>`；
+ *   主动排除 `.deleted.*`、`.trajectory.*`、compaction checkpoint、`.bak.*` 等工件。
  * - 只返回 user/assistant 的可见文本；system / tool / 内部结构块（tool_use、
  *   tool_result、thinking、media 等）一律过滤，避免泄露工具参数、凭证、路径等。
- * - transcript 读取有字节上界，避免读完超长会话或整个 `~/.openclaw`。
+ * - transcript 读取有单文件字节上界、总字节预算与文件数量上界，避免读完超长会话
+ *   或整个 sessions 目录；所有落地路径都必须限制在同一 sessions 目录内。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -34,10 +43,22 @@ export const MAX_KEYWORD_RESULTS = 5;
 /** `--last N` 的下界与上界。 */
 export const MIN_LAST = 1;
 export const MAX_LAST = 20;
-/** transcript 尾部最多读取的字节数（有界扫描）。 */
+/** 单个 transcript 文件尾部最多读取的字节数（有界扫描）。 */
 export const MAX_SCAN_BYTES = 1024 * 1024;
+/** 单次 `/history` 跨整个 lineage 读取的总字节预算。 */
+export const MAX_TOTAL_SCAN_BYTES = 4 * 1024 * 1024;
+/** 单次 `/history` 最多打开的 transcript 文件数（含当前 + 归档）。 */
+export const MAX_LINEAGE_FILES = 20;
 /** 单条消息片段的最大展示长度。 */
 export const SNIPPET_MAX = 80;
+
+/** 合法 session id：与 plugin-sdk `SAFE_SESSION_ID_RE` 保持一致。 */
+const SAFE_SESSION_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+/** 归档时间戳后缀，如 `2026-07-31T10-20-30Z` / `...30.123Z`。 */
+const ARCHIVE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d{3})?Z$/;
+/** compaction checkpoint transcript：`<id>.checkpoint.<uuid>.jsonl`。 */
+const COMPACTION_CHECKPOINT_RE =
+  /^(.+)\.checkpoint\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jsonl$/i;
 
 /** 一条对当前用户可见的历史消息。 */
 export interface HistoryMessage {
@@ -115,42 +136,151 @@ export function parseTranscriptLine(line: string): HistoryMessage | null {
 }
 
 // ---------------------------------------------------------------------------
+// lineage 归属与归档命名（本地实现，与 plugin-sdk artifacts 约定保持一致）
+// ---------------------------------------------------------------------------
+
+/**
+ * 判断一个 sessions 目录内的文件名是否属于「允许纳入历史检索」的 transcript，
+ * 并返回其 base sessionId；否则返回 null。
+ *
+ * 允许：
+ * - primary transcript：`<id>.jsonl`
+ * - `/new`、`/reset` 归档：`<id>.jsonl.reset.<iso>`
+ *
+ * 排除（返回 null）：
+ * - `sessions.json` 及其 `.bak.*` 备份
+ * - `.deleted.<iso>` 归档（用户已删除，尊重其意图）
+ * - `.trajectory.jsonl` / `.trajectory-path.json` 运行时工件
+ * - `<id>.checkpoint.<uuid>.jsonl` compaction checkpoint
+ * - 其它非 `.jsonl` / 非 reset 归档文件
+ */
+export function lineageTranscriptSessionId(fileName: string): string | null {
+  if (!fileName || fileName === "sessions.json") return null;
+  if (fileName.endsWith(".trajectory.jsonl") || fileName.endsWith(".trajectory-path.json")) {
+    return null;
+  }
+
+  // primary transcript：`<id>.jsonl`（排除 checkpoint）。
+  if (fileName.endsWith(".jsonl")) {
+    if (COMPACTION_CHECKPOINT_RE.test(fileName)) return null;
+    const base = fileName.slice(0, -".jsonl".length);
+    return base || null;
+  }
+
+  // reset 归档：`<id>.jsonl.reset.<iso>`。deleted / bak 归档不在此列，直接排除。
+  const marker = ".jsonl.reset.";
+  const idx = fileName.lastIndexOf(marker);
+  if (idx > 0) {
+    const raw = fileName.slice(idx + marker.length);
+    if (ARCHIVE_TIMESTAMP_RE.test(raw)) return fileName.slice(0, idx);
+  }
+  return null;
+}
+
+/** 从 session entry 里解析 lineage 内全部合法 session id（含当前 sessionId）。 */
+function resolveLineageSessionIds(entry: {
+  sessionId?: unknown;
+  usageFamilySessionIds?: unknown;
+}): Set<string> {
+  const ids = new Set<string>();
+  const add = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (trimmed && SAFE_SESSION_ID_RE.test(trimmed)) ids.add(trimmed);
+  };
+  add(entry.sessionId);
+  if (Array.isArray(entry.usageFamilySessionIds)) {
+    for (const id of entry.usageFamilySessionIds) add(id);
+  }
+  return ids;
+}
+
+// ---------------------------------------------------------------------------
 // transcript 文件定位与有界读取
 // ---------------------------------------------------------------------------
 
-/** 依据 (storePath, sessionKey) 解析当前会话 transcript 文件路径。 */
-function resolveTranscriptFilePath(params: {
-  sessionKey?: string;
-  storePath?: string;
-}): string | null {
-  const sessionKey = params.sessionKey?.trim();
-  const storePath = params.storePath?.trim();
-  if (!sessionKey || !storePath) return null;
+/** 一个待读取的 transcript 文件及其排序用的 mtime。 */
+interface LineageFile {
+  filePath: string;
+  mtimeMs: number;
+}
 
-  let entry: { sessionId?: string; sessionFile?: string } | undefined;
-  try {
-    const store = loadSessionStore(storePath, { skipCache: true });
-    entry = resolveSessionStoreEntry({ store, sessionKey }).existing;
-  } catch {
-    return null;
-  }
-  if (!entry?.sessionId) return null;
+/** 确认解析后的路径确实落在 sessionsDir 内（防目录穿越）。 */
+function isWithinDir(resolved: string, dir: string): boolean {
+  return resolved === dir || resolved.startsWith(dir + path.sep);
+}
 
-  const sessionsDir = path.dirname(storePath);
-
-  // 优先使用登记的 sessionFile，但必须落在 sessionsDir 内（防目录穿越）。
+/**
+ * 解析当前 session 登记的 transcript 文件（尊重 sessionFile 覆盖，但必须落在
+ * sessionsDir 内），主要用于兼容自定义 sessionFile 命名。
+ */
+function resolveCurrentSessionFile(
+  entry: { sessionId?: string; sessionFile?: string },
+  sessionsDir: string,
+): string | null {
   const candidate = typeof entry.sessionFile === "string" ? entry.sessionFile.trim() : "";
   if (candidate) {
     const resolved = path.resolve(sessionsDir, candidate);
-    if (resolved === sessionsDir || resolved.startsWith(sessionsDir + path.sep)) {
-      return resolved;
+    if (isWithinDir(resolved, sessionsDir)) return resolved;
+  }
+  if (typeof entry.sessionId === "string" && entry.sessionId.trim()) {
+    try {
+      return resolveSessionTranscriptPathInDir(entry.sessionId.trim(), sessionsDir);
+    } catch {
+      return null;
     }
   }
+  return null;
+}
+
+/**
+ * 收集同一 lineage 的全部 transcript 文件：当前 session 的 primary 文件，加上
+ * sessions 目录内 base sessionId 命中 lineage 集合的 primary / reset 归档文件。
+ * 目录列举只用于给已授权的 lineage id 找回带时间戳的归档，不做任何归属猜测。
+ */
+function collectLineageFiles(params: {
+  sessionsDir: string;
+  lineage: Set<string>;
+  currentFile: string | null;
+  maxFiles: number;
+}): LineageFile[] {
+  const { sessionsDir, lineage, currentFile, maxFiles } = params;
+  const seen = new Set<string>();
+  const files: LineageFile[] = [];
+
+  const push = (resolved: string) => {
+    if (seen.has(resolved)) return;
+    if (!isWithinDir(resolved, sessionsDir)) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      return;
+    }
+    if (!stat.isFile() || stat.size === 0) return;
+    seen.add(resolved);
+    files.push({ filePath: resolved, mtimeMs: stat.mtimeMs });
+  };
+
+  if (currentFile) push(currentFile);
+
+  let names: string[];
   try {
-    return resolveSessionTranscriptPathInDir(entry.sessionId, sessionsDir);
+    names = fs.readdirSync(sessionsDir);
   } catch {
-    return null;
+    names = [];
   }
+  for (const name of names) {
+    // readdir 返回的是纯 basename；再校验一次不含路径分隔符以防万一。
+    if (name.includes("/") || name.includes("\\")) continue;
+    const base = lineageTranscriptSessionId(name);
+    if (!base || !lineage.has(base)) continue;
+    push(path.resolve(sessionsDir, name));
+  }
+
+  // 以 mtime 倒序（最新优先）读取，配合总预算时优先保留近期会话。
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return files.slice(0, maxFiles);
 }
 
 /** 读取 transcript 文件尾部（至多 maxBytes 字节），返回完整的文本行。 */
@@ -161,7 +291,7 @@ function readTranscriptTail(filePath: string, maxBytes: number): string[] {
   } catch {
     return [];
   }
-  if (!stat.isFile() || stat.size === 0) return [];
+  if (!stat.isFile() || stat.size === 0 || maxBytes <= 0) return [];
 
   const start = Math.max(0, stat.size - maxBytes);
   const length = stat.size - start;
@@ -181,8 +311,61 @@ function readTranscriptTail(filePath: string, maxBytes: number): string[] {
   }
 }
 
+/** 解析单个 transcript 文件的可见消息（文件内保持行序 = 时间正序）。 */
+function readTranscriptMessages(filePath: string, maxBytes: number): HistoryMessage[] {
+  const out: HistoryMessage[] = [];
+  for (const line of readTranscriptTail(filePath, maxBytes)) {
+    const msg = parseTranscriptLine(line);
+    if (msg) out.push(msg);
+  }
+  return out;
+}
+
 /**
- * 读取当前 peer 会话的可见 user/assistant 消息（按时间正序）。
+ * 将多份 transcript 的消息合并成一条时间正序、已去重的时间线。
+ *
+ * - 文件按 mtime 正序（旧→新）拼接，文件内保持行序，天然近似时间正序；
+ * - 缺失 timestamp 的消息用「上一条有效时间」向前填充（同文件/跨文件），保证稳定排序；
+ * - 稳定排序键为有效时间戳，相同则回退到拼接顺序；
+ * - 以 (role + 原始 timestamp + text) 去重，保留最早出现的一条。
+ */
+function mergeLineageMessages(
+  perFile: Array<{ mtimeMs: number; messages: HistoryMessage[] }>,
+): HistoryMessage[] {
+  const ordered = perFile.slice().sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+  const entries: Array<{ msg: HistoryMessage; eff: number; seq: number }> = [];
+  let seq = 0;
+  let lastEff = 0;
+  for (const file of ordered) {
+    for (const msg of file.messages) {
+      const eff =
+        typeof msg.timestamp === "number"
+          ? msg.timestamp
+          : entries.length === 0
+            ? file.mtimeMs
+            : lastEff;
+      lastEff = eff;
+      entries.push({ msg, eff, seq: seq++ });
+    }
+  }
+
+  entries.sort((a, b) => a.eff - b.eff || a.seq - b.seq);
+
+  const seen = new Set<string>();
+  const out: HistoryMessage[] = [];
+  for (const { msg } of entries) {
+    const key = `${msg.role}\u0000${msg.timestamp ?? ""}\u0000${msg.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(msg);
+  }
+  return out;
+}
+
+/**
+ * 读取当前 peer 对话 lineage 的可见 user/assistant 消息（按时间正序、去重）。
+ * 覆盖当前 session 与 `/new`、`/reset` 前归档的历史 session。
  * 定位失败或文件缺失时返回空数组，不抛异常。
  */
 export function readSessionMessages(params: {
@@ -190,16 +373,49 @@ export function readSessionMessages(params: {
   sessionKey?: string;
   storePath?: string;
   maxBytes?: number;
+  maxTotalBytes?: number;
+  maxFiles?: number;
 }): HistoryMessage[] {
-  const filePath = resolveTranscriptFilePath(params);
-  if (!filePath) return [];
-  const lines = readTranscriptTail(filePath, params.maxBytes ?? MAX_SCAN_BYTES);
-  const out: HistoryMessage[] = [];
-  for (const line of lines) {
-    const msg = parseTranscriptLine(line);
-    if (msg) out.push(msg);
+  const sessionKey = params.sessionKey?.trim();
+  const storePath = params.storePath?.trim();
+  if (!sessionKey || !storePath) return [];
+
+  let entry: { sessionId?: string; sessionFile?: string; usageFamilySessionIds?: unknown } | undefined;
+  try {
+    const store = loadSessionStore(storePath, { skipCache: true });
+    entry = resolveSessionStoreEntry({ store, sessionKey }).existing;
+  } catch {
+    return [];
   }
-  return out;
+  if (!entry?.sessionId) return [];
+
+  const sessionsDir = path.dirname(path.resolve(storePath));
+  const lineage = resolveLineageSessionIds(entry);
+  if (lineage.size === 0) return [];
+
+  const currentFile = resolveCurrentSessionFile(entry, sessionsDir);
+  const files = collectLineageFiles({
+    sessionsDir,
+    lineage,
+    currentFile,
+    maxFiles: params.maxFiles ?? MAX_LINEAGE_FILES,
+  });
+  if (files.length === 0) return [];
+
+  const perFileCap = params.maxBytes ?? MAX_SCAN_BYTES;
+  let remaining = params.maxTotalBytes ?? MAX_TOTAL_SCAN_BYTES;
+
+  // files 已按 mtime 倒序（最新优先）；在总预算内逐个读取。
+  const perFile: Array<{ mtimeMs: number; messages: HistoryMessage[] }> = [];
+  for (const file of files) {
+    if (remaining <= 0) break;
+    const cap = Math.min(perFileCap, remaining);
+    const messages = readTranscriptMessages(file.filePath, cap);
+    remaining -= cap;
+    if (messages.length > 0) perFile.push({ mtimeMs: file.mtimeMs, messages });
+  }
+
+  return mergeLineageMessages(perFile);
 }
 
 // ---------------------------------------------------------------------------
